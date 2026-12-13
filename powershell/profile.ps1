@@ -72,6 +72,10 @@ if (Get-Command zoxide -ErrorAction SilentlyContinue) {
 
 # --- Aliases / kisayollar ---
 Set-Alias ll Get-ChildItemLong
+Set-Alias v vim
+Set-Alias n nano
+Set-Alias edit nano
+Set-Alias notepad nano
 Set-Alias grep Select-String
 Set-Alias which Get-Command
 Set-Alias .. Set-ParentLocation
@@ -113,37 +117,50 @@ function backup($file) {
     Write-Host "yedek: $file.$stamp.bak"
 }
 
-# --- ask: terminalde AI'ya sor (varsayilan: OpenRouter bedava model) ---
+# --- ask: terminalde AI'ya sor (bedava modeller arasinda rotasyon) ---
 $DotEnvFile = "$HOME\Desktop\Projects\CustomPowershell\.env"
-if (Test-Path $DotEnvFile) {
+$FreeCache   = "$HOME\.config\powershell\free-models.json"
+
+function Import-DotEnv {
+    if (-not (Test-Path $DotEnvFile)) { return }
     Get-Content $DotEnvFile | ForEach-Object {
         if ($_ -match "^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$") {
             Set-Item -Path ("Env:" + $Matches[1]) -Value $Matches[2] -ErrorAction SilentlyContinue
         }
     }
 }
+Import-DotEnv
 
-function ask {
-    param(
-        [Parameter(Mandatory)][string]$Question,
-        [string]$Model
-    )
-    $key = $env:ASK_API_KEY
-    if ([string]::IsNullOrWhiteSpace($key)) {
-        Write-Host "ASK_API_KEY tanimli degil. dotfiles\.env icine key koy." -ForegroundColor Yellow
-        return
+function Get-FreeModels {
+    param([switch]$Refresh)
+    $ttl = 600
+    if (-not $Refresh -and (Test-Path $FreeCache)) {
+        $age = ((Get-Date) - (Get-Item $FreeCache).LastWriteTime).TotalSeconds
+        if ($age -lt $ttl) {
+            $cached = Get-Content $FreeCache -Raw | ConvertFrom-Json
+            if ($cached) { return $cached }
+        }
     }
-    if (-not $Model) { $Model = $env:ASK_MODEL }
-    if (-not $Model) { $Model = "meta-llama/llama-3.3-70b-instruct:free" }
-    $provider = $env:ASK_PROVIDER
-    if (-not $provider) { $provider = "openrouter" }
+    try {
+        $r = Invoke-RestMethod "https://openrouter.ai/api/v1/models" -TimeoutSec 20
+        $free = @($r.data | Where-Object { $_.id -like "*:free" } | Select-Object -ExpandProperty id)
+        if ($free.Count -eq 0) { return @() }
+        $free | ConvertTo-Json | Set-Content $FreeCache
+        return $free
+    } catch {
+        Write-Host "model listesi alinamadi: $($_.Exception.Message)" -ForegroundColor Red
+        return @()
+    }
+}
+
+function Invoke-OpenRouter {
+    param([string]$Key, [string]$Model, [string]$Question, [string]$Provider)
     $urls = @{
         openrouter = "https://openrouter.ai/api/v1/chat/completions"
         openai     = "https://api.openai.com/v1/chat/completions"
     }
-    if (-not $urls.ContainsKey($provider)) { Write-Host "bilinmeyen provider: $provider" -ForegroundColor Red; return }
-    $headers = @{ Authorization = "Bearer $key" }
-    if ($provider -eq "openrouter") {
+    $headers = @{ Authorization = "Bearer $Key" }
+    if ($Provider -eq "openrouter") {
         $headers["HTTP-Referer"] = "https://localhost"
         $headers["X-Title"] = "powershell-ask"
     }
@@ -154,16 +171,113 @@ function ask {
             @{ role = "user"; content = $Question }
         )
     } | ConvertTo-Json -Depth 5
-    try {
-        $resp = Invoke-RestMethod -Uri $urls[$provider] -Method Post `
-            -Headers $headers -ContentType "application/json" -Body $body
-        Write-Host ""
-        Write-Host "  $($resp.choices[0].message.content)" -ForegroundColor Cyan
-        Write-Host ""
-    } catch {
-        Write-Host "AI hatasi: $($_.Exception.Message)" -ForegroundColor Red
+    Invoke-RestMethod -Uri $urls[$Provider] -Method Post -Headers $headers `
+        -ContentType "application/json" -Body $body -TimeoutSec 120
+}
+
+function ask {
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$Question,
+        [string]$Model
+    )
+    $key = $env:ASK_API_KEY
+    if ([string]::IsNullOrWhiteSpace($key)) { Write-Host "ASK_API_KEY yok. .env icine key koy." -ForegroundColor Yellow; return }
+    $provider = $env:ASK_PROVIDER
+    if (-not $provider) { $provider = "openrouter" }
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    if ($Model) { [void]$candidates.Add($Model) }
+    elseif ($env:ASK_MODEL) { [void]$candidates.Add($env:ASK_MODEL) }
+    if ($provider -eq "openrouter") {
+        $free = Get-FreeModels
+        if ($free.Count -gt 0) {
+            $shuffled = $free | Sort-Object { Get-Random }
+            foreach ($m in $shuffled) { if (-not $candidates.Contains($m)) { [void]$candidates.Add($m) } }
+        }
     }
+    if ($candidates.Count -eq 0) { Write-Host "kullanilabilir model yok. /connect dene." -ForegroundColor Red; return }
+    $maxAttempts = [Math]::Min(4, $candidates.Count)
+    $attempt = 0
+    $ok = $false
+    while (-not $ok -and $attempt -lt $maxAttempts) {
+        $m = $candidates[$attempt]
+        $attempt++
+        try {
+            $resp = Invoke-OpenRouter -Key $key -Model $m -Question $Question -Provider $provider
+            Write-Host ""
+            Write-Host "  $($resp.choices[0].message.content)" -ForegroundColor Cyan
+            Write-Host "  [$m]" -ForegroundColor DarkGray
+            Write-Host ""
+            $ok = $true
+        } catch {
+            $status = $_.Exception.Response.StatusCode.value__
+            Write-Host "  denendi: $m -> hata $status, donuluyor..." -ForegroundColor DarkYellow
+        }
+    }
+    if (-not $ok) { Write-Host "tum denemeler basarisiz. /connect ile model sec." -ForegroundColor Red }
+}
+
+function /connect {
+    $free = Get-FreeModels -Refresh
+    if ($free.Count -eq 0) { Write-Host "bedava model listesi bos." -ForegroundColor Red; return }
+    $i = 0
+    foreach ($m in $free) { $i++; Write-Host ("  {0,2}) {1}" -f $i, $m) }
+    $pick = Read-Host "numara (bos = otomatik rotasyon)"
+    if ($pick -match "^\d+$" -and [int]$pick -ge 1 -and [int]$pick -le $free.Count) {
+        $sel = $free[[int]$pick - 1]
+        $content = Get-Content $DotEnvFile -ErrorAction SilentlyContinue
+        if ($content -match "^ASK_MODEL=") { $content = $content -replace "^ASK_MODEL=.*", "ASK_MODEL=$sel" }
+        else { $content = @($content) + "ASK_MODEL=$sel" }
+        $content | Set-Content $DotEnvFile
+        $env:ASK_MODEL = $sel
+        Write-Host "baglandi: $sel" -ForegroundColor Green
+    } else {
+        $content = Get-Content $DotEnvFile -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch "^ASK_MODEL=" }
+        $content | Set-Content $DotEnvFile
+        $env:ASK_MODEL = $null
+        Write-Host "otomatik rotasyon acik" -ForegroundColor Green
+    }
+}
+Set-Alias connect /connect
+
+# --- Editör yardim kartlari ---
+function vimhelp {
+    Write-Host "`n  VIM HIZLI KART (normal mod)" -ForegroundColor Magenta
+    @(
+        "  i           ekleme moduna gir        Esc      normal moda don",
+        "  :w          kaydet                   :q!      kaydetmeden cik",
+        "  :wq / ZZ    kaydet ve cik            dd       satir sil",
+        "  yy          satir kopyala            p        yapistir",
+        "  u           geri al                  Ctrl+r   yinele",
+        "  gg / G      basa / sona git          /kelime  ara",
+        "  V           satir secimi             :%s/a/b  degistir",
+        "  :set nu     satir numaralari         :help    yardim"
+    ) | ForEach-Object { Write-Host $_ -ForegroundColor Gray }
+    Write-Host "  (nano istersen: n / nano dosya)  vim-ders`n" -ForegroundColor DarkGray
+}
+
+function nanohelp {
+    Write-Host "`n  NANO HIZLI KART" -ForegroundColor Magenta
+    @(
+        "  Ctrl+O      kaydet (Enter ile onay)  Ctrl+X   cik",
+        "  Ctrl+K      satir kes                Ctrl+U   yapistir",
+        "  Ctrl+W      ara                      Ctrl+\   degistir",
+        "  Ctrl+G      yardim                   Ctrl+C   imleci goster",
+        "  Alt+U       geri al                  Alt+E    yinele",
+        "  Ctrl+_      satira git               M-\      girinti",
+        "  ^X Enter    kaydet ve cik"
+    ) | ForEach-Object { Write-Host $_ -ForegroundColor Gray }
+    Write-Host "  (vim istersen: v / vim dosya)  nano-ders`n" -ForegroundColor DarkGray
+}
+Set-Alias vim-ders vimhelp
+Set-Alias nano-ders nanohelp
+
+# --- Kisa yollari ekrana bas (sadece etkilesimli oturum) ---
+function Show-Cheatsheet {
+    Write-Host "  ll  grep  which  z  mkcd  touch  Extract  backup  ask  vim-ders  nano-ders" -ForegroundColor DarkGray
+    Write-Host "  vim/nano icin: v dosya / n dosya   |   AI: ask `"soru`"   |   model: /connect`n" -ForegroundColor DarkGray
 }
 
 # --- Yeniden yukleme kisa yolu ---
 function reload { . $PROFILE }
+
+if ([Environment]::UserInteractive -and $Host.Name -eq "ConsoleHost") { Show-Cheatsheet }

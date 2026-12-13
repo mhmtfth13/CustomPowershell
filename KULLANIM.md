@@ -24,7 +24,12 @@
 | `Extract <zip>` | zip'i yanina acar |
 | `backup <dosya>` | `dosya.yyyymmdd-HHmmss.bak` yedegi |
 | `open <dosya>` | varsayilan uygulamayla ac |
-| `ask <soru>` | terminalde AI'ya sor (OpenRouter bedava model) |
+| `ask <soru>` | terminalde AI'ya sor — **bedava modeller arasinda otomatik doner** |
+| `/connect` | baglanacak modeli sec (bos birakirsan otomatik rotasyon) |
+| `v \[dosya\]` / `vim` | vim (yoksa) |
+| `n \[dosya\]` / `nano` / `edit` | nano editör |
+| `vim-ders` | vim kisayol karti |
+| `nano-ders` | nano kisayol karti |
 | `reload` | profili yeniden yukle |
 | `Ctrl+R` | fuzzy gecmis aramasi (fzf) |
 | `↑/↓` | yazdiginin basina uyan gecmis komutlari listeler |
